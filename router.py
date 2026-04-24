@@ -2,17 +2,19 @@
 A Distance-Vector Routing Daemon
 
 Protocol : DV-JSON over UDP (port 5000)
-Algorithm : Bellman-Ford with Split Horizon loop prevention
+Algorithm : Bellman-Ford with Split Horizon + Poisoned Reverse
 """
 
 import json
 import logging
 import os
 import socket
+import struct
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, Optional, Set
 
 
 # Logging
@@ -61,7 +63,40 @@ class RouteEntry:
 routing_table: Dict[str, RouteEntry] = {}
 table_lock = threading.Lock()  # protects routing_table from concurrent access
 
+# Flag to signal triggered updates
+triggered_update_event = threading.Event()
+
 # Helpers
+def get_local_subnets() -> Set[str]:
+    """
+    Discover directly-connected /24 subnets by inspecting actual kernel
+    interfaces (via `ip -4 addr`). This gives us the ground truth of which
+    subnets this router is currently attached to, even after link detach/attach.
+    """
+    subnets = set()
+    try:
+        result = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show"],
+            capture_output=True, text=True, timeout=5
+        )
+        for line in result.stdout.strip().split("\n"):
+            # Format: "2: eth0    inet 10.0.1.10/24 brd 10.0.1.255 scope global eth0"
+            parts = line.split()
+            for i, part in enumerate(parts):
+                if part == "inet" and i + 1 < len(parts):
+                    addr_cidr = parts[i + 1]  # e.g. "10.0.1.10/24"
+                    if "/" in addr_cidr:
+                        ip_str, prefix = addr_cidr.split("/")
+                        if ip_str.startswith("10.0."):
+                            # Compute network address
+                            octets = ip_str.split(".")
+                            net = f"{octets[0]}.{octets[1]}.{octets[2]}.0/{prefix}"
+                            subnets.add(net)
+    except Exception as exc:
+        log.warning("Failed to discover local subnets: %s", exc)
+    return subnets
+
+
 def directly_connected_subnets() -> list[str]:
     """
     Return every subnet that MY_IP belongs to, derived from the NEIGHBORS list
@@ -105,21 +140,29 @@ def build_dv_packet(destination_neighbor: Optional[str] = None) -> bytes:
     """
     Serialise the local routing table into a DV-JSON UDP payload.
 
-    Split Horizon: when destination_neighbor is given, omit any route that
-    was learned FROM that specific neighbor — we must not advertise it back.
+    Split Horizon with Poisoned Reverse: when destination_neighbor is given,
+    routes learned FROM that neighbor are advertised back with distance=INFINITY
+    (poisoned reverse) rather than being omitted. This accelerates convergence
+    by explicitly informing the neighbor that we have no independent path.
     """
     routes = []
     with table_lock:
         for entry in routing_table.values():
-            # Split Horizon filter
             if destination_neighbor and entry.learned_from == destination_neighbor:
-                continue
-            routes.append(
-                {
-                    "subnet": entry.subnet,
-                    "distance": entry.distance,
-                }
-            )
+                # Poisoned Reverse: advertise with INFINITY
+                routes.append(
+                    {
+                        "subnet": entry.subnet,
+                        "distance": INFINITY,
+                    }
+                )
+            else:
+                routes.append(
+                    {
+                        "subnet": entry.subnet,
+                        "distance": entry.distance,
+                    }
+                )
 
     packet = {
         "router_id": MY_IP,
@@ -181,6 +224,9 @@ def update_logic(neighbor_ip: str, routes_from_neighbor: list[dict]) -> None:
             if new_dist >= INFINITY:
                 # Treat as route withdrawal — if we were using this neighbor, remove route
                 if subnet in routing_table and routing_table[subnet].next_hop == neighbor_ip:
+                    # Don't remove directly-connected subnets
+                    if routing_table[subnet].learned_from == "self":
+                        continue
                     log.info(
                         "Route WITHDRAWN: %s via %s (metric reached infinity)",
                         subnet,
@@ -204,6 +250,10 @@ def update_logic(neighbor_ip: str, routes_from_neighbor: list[dict]) -> None:
                 apply_kernel_route(subnet, neighbor_ip)
                 log.info("Route ADDED: %s dist=%d via=%s", subnet, new_dist, neighbor_ip)
                 changed = True
+
+            elif existing.learned_from == "self":
+                # Never overwrite directly-connected routes with learned routes
+                continue
 
             elif new_dist < existing.distance:
                 # Strictly better path found
@@ -229,8 +279,76 @@ def update_logic(neighbor_ip: str, routes_from_neighbor: list[dict]) -> None:
                     changed = True
                 existing.last_updated = time.time()
 
+            elif existing.is_expired(ROUTE_TIMEOUT / 2):
+                # Current route is stale (no update from current next-hop for a while).
+                # Accept this alternate path even if it's equal or slightly worse,
+                # so we fail over before the old route fully expires.
+                log.info(
+                    "Route FAILOVER: %s dist %d→%d via=%s (stale route via %s)",
+                    subnet,
+                    existing.distance,
+                    new_dist,
+                    neighbor_ip,
+                    existing.next_hop,
+                )
+                existing.distance = new_dist
+                existing.next_hop = neighbor_ip
+                existing.learned_from = neighbor_ip
+                existing.last_updated = time.time()
+                apply_kernel_route(subnet, neighbor_ip)
+                changed = True
+
     if changed:
         log_routing_table()
+        # Trigger an immediate broadcast so neighbors converge faster
+        triggered_update_event.set()
+
+
+def refresh_directly_connected() -> None:
+    """
+    Re-scan actual kernel interfaces and update directly-connected (distance=0)
+    routes. This handles dynamic link attach/detach events:
+    - New subnet appears  → add distance=0 entry + kernel route
+    - Existing subnet gone → remove distance=0 entry so it can be learned from neighbors
+    """
+    current_subnets = get_local_subnets()
+
+    with table_lock:
+        # Check for subnets we lost (interface went away)
+        lost = []
+        for subnet, entry in routing_table.items():
+            if entry.learned_from == "self" and subnet not in current_subnets:
+                lost.append(subnet)
+
+        for subnet in lost:
+            log.warning("Direct subnet LOST (interface down): %s", subnet)
+            del routing_table[subnet]
+            # Don't remove kernel route — kernel already did it when interface went down
+
+        # Check for new subnets that appeared (interface came up)
+        for subnet in current_subnets:
+            if subnet not in routing_table:
+                routing_table[subnet] = RouteEntry(
+                    subnet=subnet,
+                    distance=0,
+                    next_hop="0.0.0.0",
+                    learned_from="self",
+                )
+                log.info("Direct subnet DISCOVERED: %s dist=0 (self)", subnet)
+            elif routing_table[subnet].learned_from != "self":
+                # We now have a direct connection — override the learned route
+                old_dist = routing_table[subnet].distance
+                routing_table[subnet] = RouteEntry(
+                    subnet=subnet,
+                    distance=0,
+                    next_hop="0.0.0.0",
+                    learned_from="self",
+                )
+                log.info(
+                    "Direct subnet RECLAIMED: %s dist %d→0 (self)",
+                    subnet,
+                    old_dist,
+                )
 
 
 def expire_stale_routes() -> None:
@@ -239,6 +357,7 @@ def expire_stale_routes() -> None:
     than ROUTE_TIMEOUT. This handles the case where a neighbor goes silent
     (crashed / disconnected) and never sends a withdrawal.
     """
+    changed = False
     with table_lock:
         stale = [
             subnet
@@ -249,6 +368,11 @@ def expire_stale_routes() -> None:
             log.warning("Route EXPIRED: %s (no update for %.0fs)", subnet, ROUTE_TIMEOUT)
             del routing_table[subnet]
             remove_kernel_route(subnet)
+            changed = True
+
+    if changed:
+        # Trigger an immediate broadcast so neighbors learn quickly
+        triggered_update_event.set()
 
 
 
@@ -256,8 +380,9 @@ def expire_stale_routes() -> None:
 def broadcast_updates() -> None:
     """
     Sender thread.
-    Every BROADCAST_INTERVAL seconds, send a DV-JSON packet to each neighbor
-    with Split Horizon applied (each neighbor gets a customised view).
+    Every BROADCAST_INTERVAL seconds (or sooner on triggered updates),
+    send a DV-JSON packet to each neighbor with Split Horizon + Poisoned
+    Reverse applied (each neighbor gets a customised view).
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -273,8 +398,14 @@ def broadcast_updates() -> None:
             except OSError as exc:
                 log.error("Send error to %s: %s", neighbor, exc)
 
+        # Re-scan interfaces for link attach/detach
+        refresh_directly_connected()
+
         expire_stale_routes()
-        time.sleep(BROADCAST_INTERVAL)
+
+        # Wait for either the broadcast interval or a triggered update
+        triggered_update_event.wait(timeout=BROADCAST_INTERVAL)
+        triggered_update_event.clear()
 
 
 def listen_for_updates() -> None:
@@ -325,7 +456,7 @@ def initialise_routing_table() -> None:
     Seed the routing table with directly connected subnets (distance = 0).
     These entries are permanent and are never expired or overwritten by neighbors.
     """
-    for subnet in directly_connected_subnets():
+    for subnet in get_local_subnets():
         routing_table[subnet] = RouteEntry(
             subnet=subnet,
             distance=0,
@@ -351,6 +482,13 @@ if __name__ == "__main__":
 
     if not NEIGHBORS:
         log.warning("No neighbors configured — router will only advertise its own subnets.")
+
+    # Wait briefly for Docker to finish attaching all networks to this container.
+    # Docker attaches additional networks AFTER the container starts, so interfaces
+    # may not all be present immediately.
+    startup_delay = float(os.getenv("STARTUP_DELAY", "3"))
+    log.info("Waiting %.0fs for all network interfaces to be attached...", startup_delay)
+    time.sleep(startup_delay)
 
     initialise_routing_table()
 
